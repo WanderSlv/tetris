@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+logs/
+.tetris_config.json
+.tetris_highscore
