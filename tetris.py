@@ -7,10 +7,14 @@ import heapq
 import json
 import os
 import random
+import re
+import select
+import sys
 import time
 
 BOARD_WIDTH = 10
 BOARD_HEIGHT = 20
+MAX_SENSITIVITY = 10
 _BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HIGHSCORE_FILE = os.path.join(_BASE_DIR, ".tetris_highscore")
 CONFIG_FILE = os.path.join(_BASE_DIR, ".tetris_config.json")
@@ -33,8 +37,12 @@ def load_config(path=CONFIG_FILE):
             data = json.load(fh)
         if isinstance(data, dict):
             config["start_level"] = _clamp_int(data.get("start_level"), 1, 10, DEFAULT_CONFIG["start_level"])
-            config["lateral_sens"] = _clamp_int(data.get("lateral_sens"), 1, 5, DEFAULT_CONFIG["lateral_sens"])
-            config["down_sens"] = _clamp_int(data.get("down_sens"), 1, 5, DEFAULT_CONFIG["down_sens"])
+            config["lateral_sens"] = _clamp_int(
+                data.get("lateral_sens"), 1, MAX_SENSITIVITY, DEFAULT_CONFIG["lateral_sens"]
+            )
+            config["down_sens"] = _clamp_int(
+                data.get("down_sens"), 1, MAX_SENSITIVITY, DEFAULT_CONFIG["down_sens"]
+            )
     except (OSError, ValueError, TypeError):
         pass
     return config
@@ -44,8 +52,12 @@ def save_config(config, path=CONFIG_FILE):
     """Persist player settings to JSON."""
     sanitized = {
         "start_level": _clamp_int(config.get("start_level"), 1, 10, DEFAULT_CONFIG["start_level"]),
-        "lateral_sens": _clamp_int(config.get("lateral_sens"), 1, 5, DEFAULT_CONFIG["lateral_sens"]),
-        "down_sens": _clamp_int(config.get("down_sens"), 1, 5, DEFAULT_CONFIG["down_sens"]),
+        "lateral_sens": _clamp_int(
+            config.get("lateral_sens"), 1, MAX_SENSITIVITY, DEFAULT_CONFIG["lateral_sens"]
+        ),
+        "down_sens": _clamp_int(
+            config.get("down_sens"), 1, MAX_SENSITIVITY, DEFAULT_CONFIG["down_sens"]
+        ),
     }
     try:
         with open(path, "w", encoding="utf-8") as fh:
@@ -263,27 +275,51 @@ TSPIN_DRILLS = [
     },
 ]
 
-# (cooldown_s, repeat_window_s, repeat_steps, label)
+# Legacy fallback profiles: (cooldown_s, repeat_window_s, repeat_steps, label)
 SENSITIVITY_PROFILES = {
     1: (0.11, 0.0, 1, "Suave"),
     2: (0.06, 0.0, 1, "Moderada"),
     3: (0.03, 0.0, 1, "Normal"),
     4: (0.015, 0.0, 1, "Rapida"),
     5: (0.0, 0.0, 1, "Turbo"),
+    6: (0.0, 0.10, 2, "Ultra"),
+    7: (0.0, 0.13, 2, "Pro"),
+    8: (0.0, 0.15, 3, "Hyper"),
+    9: (0.0, 0.17, 4, "Flash"),
+    10: (0.0, 0.20, 10, "Instant"),
+}
+
+# True key-hold DAS/ARR profiles (das_s, arr_s) when key-release events are supported
+DAS_ARR_PROFILES = {
+    1: (0.210, 0.090),
+    2: (0.180, 0.065),
+    3: (0.150, 0.045),
+    4: (0.125, 0.030),
+    5: (0.105, 0.020),
+    6: (0.090, 0.014),
+    7: (0.075, 0.009),
+    8: (0.062, 0.005),
+    9: (0.050, 0.002),
+    10: (0.042, 0.000),
 }
 
 
 class MoveController:
-    """Computes how many cells to move based on configured sensitivity."""
+    """Computes how many cells to move based on configured sensitivity (fallback mode)."""
 
     OPPOSITE_ACTION = {"left": "right", "right": "left"}
 
     def __init__(self):
         self.last_times = {}
 
+    def reset_cooldowns(self):
+        """Clear movement cooldown timestamps so immediate post-rotate moves are never dropped."""
+        self.last_times.clear()
+
     def steps_for(self, action, sensitivity, now):
         """Return 0 (throttled), 1 (single step), or N (accelerated repeat)."""
-        cooldown, repeat_window, repeat_steps, _ = SENSITIVITY_PROFILES[sensitivity]
+        sens = max(1, min(MAX_SENSITIVITY, sensitivity))
+        cooldown, repeat_window, repeat_steps, _ = SENSITIVITY_PROFILES[sens]
         last_time = self.last_times.get(action)
         elapsed = now - last_time if last_time is not None else float("inf")
 
@@ -296,6 +332,313 @@ class MoveController:
         if opposite:
             self.last_times.pop(opposite, None)
         return steps
+
+
+class HeldKeyController:
+    """True DAS/ARR key-hold tracker using press/release events (non-interrupting on rotate)."""
+
+    def __init__(self):
+        self.held_horiz = []  # ordered list of (source_key, direction) pairs; last entry wins
+        self.horiz_press_time = 0.0
+        self.horiz_arr_time = None
+        self.held_down_keys = set()
+        self.down_press_time = 0.0
+        self.down_arr_time = None
+
+    def clear(self):
+        """Clear all held key states (used on pause, menu, reset, game over)."""
+        self.held_horiz.clear()
+        self.horiz_arr_time = None
+        self.held_down_keys.clear()
+        self.down_arr_time = None
+
+    def active_horizontal(self):
+        """Return currently active horizontal direction ('left' or 'right') or None."""
+        return self.held_horiz[-1][1] if self.held_horiz else None
+
+    def press_horizontal(self, source_key, direction, now):
+        """Register a horizontal key press; returns 1 for the immediate initial step."""
+        self.held_horiz = [(sk, d) for sk, d in self.held_horiz if sk != source_key]
+        self.held_horiz.append((source_key, direction))
+        self.horiz_press_time = now
+        self.horiz_arr_time = None
+        return 1
+
+    def release_horizontal(self, source_key, now, lateral_sens):
+        """Register a horizontal key release; preserves DAS if the opposite key is still held."""
+        prev_active = self.active_horizontal()
+        self.held_horiz = [(sk, d) for sk, d in self.held_horiz if sk != source_key]
+        new_active = self.active_horizontal()
+        if new_active is not None and new_active != prev_active:
+            # Opposite key was still held: keep DAS charged so movement resumes immediately
+            das_s, _ = DAS_ARR_PROFILES[max(1, min(MAX_SENSITIVITY, lateral_sens))]
+            self.horiz_press_time = now - das_s
+            self.horiz_arr_time = None
+        elif new_active is None:
+            self.horiz_arr_time = None
+
+    def press_down(self, source_key, now):
+        """Register a soft-drop key press; returns 1 for the immediate initial row."""
+        already_held = bool(self.held_down_keys)
+        self.held_down_keys.add(source_key)
+        if not already_held:
+            self.down_press_time = now
+            self.down_arr_time = None
+            return 1
+        return 0
+
+    def release_down(self, source_key):
+        """Register a soft-drop key release."""
+        self.held_down_keys.discard(source_key)
+        if not self.held_down_keys:
+            self.down_arr_time = None
+
+    def tick(self, now, lateral_sens, down_sens):
+        """Return (horiz_dx, horiz_steps, down_steps) to apply for currently held keys."""
+        horiz_dx = 0
+        horiz_steps = 0
+        active_dir = self.active_horizontal()
+        if active_dir is not None:
+            das_s, arr_s = DAS_ARR_PROFILES[max(1, min(MAX_SENSITIVITY, lateral_sens))]
+            if now - self.horiz_press_time >= das_s:
+                horiz_dx = -1 if active_dir == "left" else 1
+                if arr_s <= 0.0:
+                    horiz_steps = BOARD_WIDTH
+                    self.horiz_arr_time = now
+                elif self.horiz_arr_time is None:
+                    horiz_steps = 1
+                    self.horiz_arr_time = now
+                else:
+                    elapsed = now - self.horiz_arr_time
+                    if elapsed >= arr_s:
+                        horiz_steps = min(BOARD_WIDTH, int(elapsed / arr_s))
+                        self.horiz_arr_time += horiz_steps * arr_s
+
+        down_steps = 0
+        if self.held_down_keys:
+            das_s, arr_s = DAS_ARR_PROFILES[max(1, min(MAX_SENSITIVITY, down_sens))]
+            # Soft drop feels snappier with slightly shorter initial DAS
+            down_das = das_s * 0.70
+            if now - self.down_press_time >= down_das:
+                if arr_s <= 0.0:
+                    down_steps = BOARD_HEIGHT
+                    self.down_arr_time = now
+                elif self.down_arr_time is None:
+                    down_steps = 1
+                    self.down_arr_time = now
+                else:
+                    elapsed = now - self.down_arr_time
+                    if elapsed >= arr_s:
+                        down_steps = min(BOARD_HEIGHT, int(elapsed / arr_s))
+                        self.down_arr_time += down_steps * arr_s
+
+        return horiz_dx, horiz_steps, down_steps
+
+
+_CSI_ARROW_RE = re.compile(rb"^\x1b\[(?:1)?(?:;(\d+)(?::(\d+))?)?([ABCD])")
+_CSI_U_RE = re.compile(rb"^\x1b\[(\d+)(?::\d+)*(?:;(\d+)(?::(\d+))?)?u")
+_CSI_GENERIC_RE = re.compile(rb"^\x1b\[[0-9;:?]*[A-Za-z~]")
+_SS3_ARROW_RE = re.compile(rb"^\x1bO([ABCD])")
+
+_ARROW_MAP = {b"A": "up", b"B": "down", b"C": "right", b"D": "left"}
+_KITTY_EVENT_MAP = {1: "press", 2: "repeat", 3: "release"}
+_KITTY_SPECIAL_CODEPOINTS = {
+    13: "enter",
+    27: "esc",
+    32: "space",
+    57350: "left",
+    57351: "right",
+    57352: "up",
+    57353: "down",
+    57414: "enter",
+    57417: "left",
+    57418: "right",
+    57419: "up",
+    57420: "down",
+}
+
+
+def parse_kitty_events(buf):
+    """Parse raw terminal bytes into (events, remaining_buffer).
+
+    Each event is a tuple (key_name, event_type) where event_type is
+    'press', 'repeat', or 'release'.
+    """
+    events = []
+    i = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        if b == 0x1B:  # ESC
+            if i + 1 >= n:
+                # Could be start of an escape sequence split across reads
+                return events, buf[i:]
+            nxt = buf[i + 1]
+            if nxt == ord("["):
+                rem = buf[i:]
+                m = _CSI_ARROW_RE.match(rem)
+                if m:
+                    ev_code = int(m.group(2)) if m.group(2) else 1
+                    ev_type = _KITTY_EVENT_MAP.get(ev_code, "press")
+                    events.append((_ARROW_MAP[m.group(3)], ev_type))
+                    i += m.end()
+                    continue
+                m = _CSI_U_RE.match(rem)
+                if m:
+                    cp = int(m.group(1))
+                    mods = int(m.group(2)) if m.group(2) else 1
+                    ev_code = int(m.group(3)) if m.group(3) else 1
+                    ev_type = _KITTY_EVENT_MAP.get(ev_code, "press")
+                    ctrl_pressed = bool((mods - 1) & 4)
+                    if ctrl_pressed and cp in (ord("c"), ord("C")):
+                        events.append(("ctrl_c", ev_type))
+                    elif cp in _KITTY_SPECIAL_CODEPOINTS:
+                        events.append((_KITTY_SPECIAL_CODEPOINTS[cp], ev_type))
+                    elif 33 <= cp <= 126:
+                        events.append((chr(cp).lower(), ev_type))
+                    i += m.end()
+                    continue
+                m = _CSI_GENERIC_RE.match(rem)
+                if m:
+                    i += m.end()
+                    continue
+                # Incomplete CSI sequence: wait for more bytes unless buffer is excessively long
+                if len(rem) < 32:
+                    return events, rem
+                i += 1
+                continue
+            if nxt == ord("O"):
+                if i + 2 >= n:
+                    return events, buf[i:]
+                m = _SS3_ARROW_RE.match(buf[i:])
+                if m:
+                    events.append((_ARROW_MAP[m.group(1)], "press"))
+                    i += m.end()
+                    continue
+                i += 2
+                continue
+            events.append(("esc", "press"))
+            i += 1
+            continue
+
+        if b == 0x03:  # Ctrl+C
+            events.append(("ctrl_c", "press"))
+        elif b in (0x0A, 0x0D):
+            events.append(("enter", "press"))
+        elif b == 0x20:
+            events.append(("space", "press"))
+        elif 33 <= b <= 126:
+            events.append((chr(b).lower(), "press"))
+        i += 1
+    return events, b""
+
+
+_CURSES_KEY_MAP = {
+    curses.KEY_LEFT: "left",
+    curses.KEY_RIGHT: "right",
+    curses.KEY_UP: "up",
+    curses.KEY_DOWN: "down",
+    curses.KEY_ENTER: "enter",
+    10: "enter",
+    13: "enter",
+    ord(" "): "space",
+    27: "esc",
+    3: "ctrl_c",
+}
+
+
+class TerminalInput:
+    """Unified input reader supporting Kitty press/release protocol with curses fallback."""
+
+    def __init__(self, stdscr):
+        self.stdscr = stdscr
+        self.kitty_enabled = False
+        self._buf = b""
+        self._fd = None
+
+    def enable(self):
+        """Probe terminal for Kitty Keyboard Protocol and enable press/release reporting."""
+        try:
+            if not (sys.stdin.isatty() and sys.stdout.isatty()):
+                return False
+            fd = sys.stdin.fileno()
+            out_fd = sys.stdout.fileno()
+            # Query Kitty keyboard flags + Primary Device Attributes (DA1)
+            os.write(out_fd, b"\x1b[?u\x1b[c")
+            reply = b""
+            deadline = time.monotonic() + 0.08
+            while time.monotonic() < deadline:
+                rem = max(0.0, deadline - time.monotonic())
+                ready, _, _ = select.select([fd], [], [], rem)
+                if not ready:
+                    break
+                chunk = os.read(fd, 256)
+                if not chunk:
+                    break
+                reply += chunk
+                if b"c" in reply:
+                    break
+            if re.search(rb"\x1b\[\?\d+u", reply):
+                # Push flags: 1 (disambiguate) | 2 (report event types) | 8 (report all keys as escape codes)
+                os.write(out_fd, b"\x1b[>11u")
+                self.kitty_enabled = True
+                self._fd = fd
+                return True
+        except OSError:
+            pass
+        return False
+
+    def disable(self):
+        """Restore terminal keyboard mode if Kitty protocol was enabled."""
+        if self.kitty_enabled:
+            try:
+                os.write(sys.stdout.fileno(), b"\x1b[<u")
+            except OSError:
+                pass
+            self.kitty_enabled = False
+
+    def poll(self, timeout_s=0.004):
+        """Return a list of (key_name, event_type) events available within timeout_s."""
+        if self.kitty_enabled and self._fd is not None:
+            ready, _, _ = select.select([self._fd], [], [], timeout_s)
+            if ready:
+                try:
+                    chunk = os.read(self._fd, 1024)
+                    if chunk:
+                        self._buf += chunk
+                except OSError:
+                    pass
+            if not self._buf:
+                return []
+            events, self._buf = parse_kitty_events(self._buf)
+            # If a bare ESC is left sitting with no follow-up bytes, flush it as 'esc'
+            if self._buf == b"\x1b":
+                ready2, _, _ = select.select([self._fd], [], [], 0.002)
+                if not ready2:
+                    events.append(("esc", "press"))
+                    self._buf = b""
+            return events
+
+        # Legacy curses fallback: wait once, then drain all buffered keys in this frame
+        self.stdscr.timeout(max(1, int(timeout_s * 1000)))
+        first = self.stdscr.getch()
+        if first == -1:
+            return []
+        raw_keys = [first]
+        self.stdscr.timeout(0)
+        while len(raw_keys) < 16:
+            nxt = self.stdscr.getch()
+            if nxt == -1:
+                break
+            raw_keys.append(nxt)
+
+        events = []
+        for k in raw_keys:
+            if k in _CURSES_KEY_MAP:
+                events.append((_CURSES_KEY_MAP[k], "press"))
+            elif 33 <= k <= 126:
+                events.append((chr(k).lower(), "press"))
+        return events
 
 
 def rotate_matrix(matrix, clockwise=True):
@@ -1773,8 +2116,8 @@ def render_menu(stdscr, selected_idx, start_level, lateral_sens, down_sens, high
         "Iniciar Jogo",
         "Treino T-Spin",
         f"Nivel Inicial: [ {start_level:2d} ]",
-        f"Sens. Lateral: [ {lateral_sens} {lat_label:<8} ]",
-        f"Sens. Baixo  : [ {down_sens} {down_label:<8} ]",
+        f"Sens. Lateral: [ {lateral_sens:2d} {lat_label:<8} ]",
+        f"Sens. Baixo  : [ {down_sens:2d} {down_label:<8} ]",
         "Sair",
     ]
     for idx, label in enumerate(options):
@@ -1782,16 +2125,17 @@ def render_menu(stdscr, selected_idx, start_level, lateral_sens, down_sens, high
         oy = origin_y + 7 + idx * 2
         ox = origin_x + (menu_w - len(text)) // 2
         if idx == selected_idx:
-            stdscr.addstr(oy, ox, f"> {label} <", curses.A_REVERSE | curses.A_BOLD)
+            _safe_addstr(stdscr, oy, ox, f"> {label} <", curses.A_REVERSE | curses.A_BOLD)
         else:
-            stdscr.addstr(oy, ox, text)
+            _safe_addstr(stdscr, oy, ox, text)
 
     hints = [
         "↑/↓: Navegar   ←/→: Ajustar",
         "Enter/Espaco: Confirmar   Q: Sair",
     ]
     for idx, hint in enumerate(hints):
-        stdscr.addstr(
+        _safe_addstr(
+            stdscr,
             origin_y + 19 + idx,
             origin_x + (menu_w - len(hint)) // 2,
             hint,
@@ -1801,166 +2145,230 @@ def render_menu(stdscr, selected_idx, start_level, lateral_sens, down_sens, high
     stdscr.refresh()
 
 
-def show_menu(stdscr, high_score, start_level=1, lateral_sens=3, down_sens=3):
+def show_menu(stdscr, high_score, start_level=1, lateral_sens=3, down_sens=3, term_input=None):
     """Run the start menu loop. Returns (mode, start_level, lateral_sens, down_sens) or None."""
     selected_idx = 0
     num_options = 6
+    reader = term_input or TerminalInput(stdscr)
 
     while True:
         render_menu(stdscr, selected_idx, start_level, lateral_sens, down_sens, high_score)
-        key = stdscr.getch()
-        if key == -1:
+        events = reader.poll(timeout_s=0.03)
+        if not events:
             continue
 
-        if key in (ord("q"), ord("Q")):
-            return None
-        if key in (curses.KEY_UP, ord("w"), ord("W")):
-            selected_idx = (selected_idx - 1) % num_options
-        elif key in (curses.KEY_DOWN, ord("s"), ord("S")):
-            selected_idx = (selected_idx + 1) % num_options
-        elif key in (curses.KEY_LEFT, ord("a"), ord("A")):
-            if selected_idx == 2:
-                start_level = max(1, start_level - 1)
-            elif selected_idx == 3:
-                lateral_sens = max(1, lateral_sens - 1)
-            elif selected_idx == 4:
-                down_sens = max(1, down_sens - 1)
-            save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
-        elif key in (curses.KEY_RIGHT, ord("d"), ord("D")):
-            if selected_idx == 2:
-                start_level = min(10, start_level + 1)
-            elif selected_idx == 3:
-                lateral_sens = min(5, lateral_sens + 1)
-            elif selected_idx == 4:
-                down_sens = min(5, down_sens + 1)
-            save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
-        elif key in (curses.KEY_ENTER, 10, 13, ord(" ")):
-            if selected_idx == 0:
-                save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
-                return "classic", start_level, lateral_sens, down_sens
-            if selected_idx == 1:
-                save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
-                return "tspin", start_level, lateral_sens, down_sens
-            if selected_idx == 2:
-                start_level = 1 if start_level >= 10 else start_level + 1
-            elif selected_idx == 3:
-                lateral_sens = 1 if lateral_sens >= 5 else lateral_sens + 1
-            elif selected_idx == 4:
-                down_sens = 1 if down_sens >= 5 else down_sens + 1
-            elif selected_idx == 5:
+        for key_name, ev_type in events:
+            if ev_type == "release":
+                continue
+            if key_name in ("q", "ctrl_c"):
                 return None
-            save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
+            if key_name in ("up", "w"):
+                selected_idx = (selected_idx - 1) % num_options
+            elif key_name in ("down", "s"):
+                selected_idx = (selected_idx + 1) % num_options
+            elif key_name in ("left", "a"):
+                if selected_idx == 2:
+                    start_level = max(1, start_level - 1)
+                elif selected_idx == 3:
+                    lateral_sens = max(1, lateral_sens - 1)
+                elif selected_idx == 4:
+                    down_sens = max(1, down_sens - 1)
+                save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
+            elif key_name in ("right", "d"):
+                if selected_idx == 2:
+                    start_level = min(10, start_level + 1)
+                elif selected_idx == 3:
+                    lateral_sens = min(MAX_SENSITIVITY, lateral_sens + 1)
+                elif selected_idx == 4:
+                    down_sens = min(MAX_SENSITIVITY, down_sens + 1)
+                save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
+            elif key_name in ("enter", "space"):
+                if ev_type == "repeat":
+                    continue
+                if selected_idx == 0:
+                    save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
+                    return "classic", start_level, lateral_sens, down_sens
+                if selected_idx == 1:
+                    save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
+                    return "tspin", start_level, lateral_sens, down_sens
+                if selected_idx == 2:
+                    start_level = 1 if start_level >= 10 else start_level + 1
+                elif selected_idx == 3:
+                    lateral_sens = 1 if lateral_sens >= MAX_SENSITIVITY else lateral_sens + 1
+                elif selected_idx == 4:
+                    down_sens = 1 if down_sens >= MAX_SENSITIVITY else down_sens + 1
+                elif selected_idx == 5:
+                    return None
+                save_config({"start_level": start_level, "lateral_sens": lateral_sens, "down_sens": down_sens})
 
 
 def run_game(stdscr):
     """Main curses event loop."""
     curses.curs_set(0)
-    stdscr.timeout(8)
+    stdscr.timeout(4)
     stdscr.keypad(True)
     init_colors()
 
-    game = TetrisGame()
-    config = load_config()
-    menu_choice = show_menu(
-        stdscr,
-        game.high_score,
-        start_level=config["start_level"],
-        lateral_sens=config["lateral_sens"],
-        down_sens=config["down_sens"],
-    )
-    if menu_choice is None:
-        return
-    mode, start_level, lateral_sens, down_sens = menu_choice
-    game.reset(start_level=start_level, training_mode=(mode == "tspin"))
-    move_ctrl = MoveController()
-    last_drop = time.monotonic()
-    needs_render = True
-
-    while True:
-        now = time.monotonic()
-        if not game.paused and not game.game_over:
-            if now - last_drop >= game.drop_interval():
-                game.move(0, 1, now=now)
-                last_drop = now
-                needs_render = True
-            if game.update_lock(now):
-                last_drop = now
-                needs_render = True
-
-        if needs_render:
-            render(stdscr, game)
-            needs_render = False
-
-        key = stdscr.getch()
-        if key == -1:
-            continue
-
+    term_input = TerminalInput(stdscr)
+    term_input.enable()
+    try:
+        game = TetrisGame()
+        config = load_config()
+        menu_choice = show_menu(
+            stdscr,
+            game.high_score,
+            start_level=config["start_level"],
+            lateral_sens=config["lateral_sens"],
+            down_sens=config["down_sens"],
+            term_input=term_input,
+        )
+        if menu_choice is None:
+            return
+        mode, start_level, lateral_sens, down_sens = menu_choice
+        game.reset(start_level=start_level, training_mode=(mode == "tspin"))
+        move_ctrl = MoveController()
+        held_ctrl = HeldKeyController()
+        last_drop = time.monotonic()
         needs_render = True
 
-        if key in (ord("q"), ord("Q")):
-            break
-        if key in (ord("m"), ord("M")) and (game.game_over or game.training_mode or game.paused):
-            menu_choice = show_menu(
-                stdscr,
-                game.high_score,
-                start_level=game.start_level,
-                lateral_sens=lateral_sens,
-                down_sens=down_sens,
-            )
-            if menu_choice is None:
+        while True:
+            now = time.monotonic()
+            if not game.paused and not game.game_over:
+                if term_input.kitty_enabled:
+                    horiz_dx, horiz_steps, down_steps = held_ctrl.tick(now, lateral_sens, down_sens)
+                    if horiz_steps and game.move_lateral(horiz_dx, horiz_steps, now=now):
+                        needs_render = True
+                    if down_steps and game.soft_drop(down_steps, now=now):
+                        last_drop = now
+                        needs_render = True
+
+                if now - last_drop >= game.drop_interval():
+                    game.move(0, 1, now=now)
+                    last_drop = now
+                    needs_render = True
+                if game.update_lock(now):
+                    last_drop = now
+                    needs_render = True
+
+            if needs_render:
+                render(stdscr, game)
+                needs_render = False
+
+            events = term_input.poll(timeout_s=0.004)
+            if not events:
+                continue
+
+            now = time.monotonic()
+            quit_game = False
+            for key_name, ev_type in events:
+                # Always process releases for movement keys so keys never get stuck
+                if ev_type == "release":
+                    if term_input.kitty_enabled:
+                        if key_name in ("left", "a", "right", "d"):
+                            held_ctrl.release_horizontal(key_name, now, lateral_sens)
+                        elif key_name in ("down", "s"):
+                            held_ctrl.release_down(key_name)
+                    continue
+
+                if term_input.kitty_enabled and ev_type == "repeat":
+                    # DAS/ARR engine drives smooth repeats; ignore OS key-repeat jitter
+                    continue
+
+                needs_render = True
+
+                if key_name in ("q", "ctrl_c"):
+                    quit_game = True
+                    break
+                if key_name == "m" and (game.game_over or game.training_mode or game.paused):
+                    held_ctrl.clear()
+                    menu_choice = show_menu(
+                        stdscr,
+                        game.high_score,
+                        start_level=game.start_level,
+                        lateral_sens=lateral_sens,
+                        down_sens=down_sens,
+                        term_input=term_input,
+                    )
+                    if menu_choice is None:
+                        quit_game = True
+                        break
+                    mode, start_level, lateral_sens, down_sens = menu_choice
+                    game.reset(start_level=start_level, training_mode=(mode == "tspin"))
+                    move_ctrl = MoveController()
+                    held_ctrl.clear()
+                    last_drop = time.monotonic()
+                    break
+                if key_name == "r":
+                    game.reset()
+                    move_ctrl = MoveController()
+                    held_ctrl.clear()
+                    last_drop = time.monotonic()
+                    break
+                if key_name == "n" and game.training_mode:
+                    game.load_drill(game.drill_index + 1)
+                    move_ctrl = MoveController()
+                    held_ctrl.clear()
+                    last_drop = time.monotonic()
+                    break
+                if key_name == "b" and game.training_mode:
+                    game.load_drill(game.drill_index - 1)
+                    move_ctrl = MoveController()
+                    held_ctrl.clear()
+                    last_drop = time.monotonic()
+                    break
+                if key_name == "p":
+                    if not game.game_over:
+                        game.paused = not game.paused
+                        held_ctrl.clear()
+                        last_drop = time.monotonic()
+                        if not game.paused and game.lock_start is not None:
+                            game.lock_start = last_drop
+                    continue
+
+                if game.paused or game.game_over:
+                    continue
+
+                if key_name in ("left", "a"):
+                    if term_input.kitty_enabled:
+                        steps = held_ctrl.press_horizontal(key_name, "left", now)
+                    else:
+                        steps = move_ctrl.steps_for("left", lateral_sens, now)
+                    if steps:
+                        game.move_lateral(-1, steps, now=now)
+                elif key_name in ("right", "d"):
+                    if term_input.kitty_enabled:
+                        steps = held_ctrl.press_horizontal(key_name, "right", now)
+                    else:
+                        steps = move_ctrl.steps_for("right", lateral_sens, now)
+                    if steps:
+                        game.move_lateral(1, steps, now=now)
+                elif key_name in ("down", "s"):
+                    if term_input.kitty_enabled:
+                        steps = held_ctrl.press_down(key_name, now)
+                    else:
+                        steps = move_ctrl.steps_for("down", down_sens, now)
+                    if steps and game.soft_drop(steps, now=now):
+                        last_drop = time.monotonic()
+                elif key_name in ("up", "w", "x"):
+                    game.rotate(clockwise=True, now=now)
+                    if not term_input.kitty_enabled:
+                        move_ctrl.reset_cooldowns()
+                elif key_name == "z":
+                    game.rotate(clockwise=False, now=now)
+                    if not term_input.kitty_enabled:
+                        move_ctrl.reset_cooldowns()
+                elif key_name == "space":
+                    game.hard_drop()
+                    last_drop = time.monotonic()
+                elif key_name in ("c", "h"):
+                    game.hold()
+                    if not term_input.kitty_enabled:
+                        move_ctrl.reset_cooldowns()
+
+            if quit_game:
                 break
-            mode, start_level, lateral_sens, down_sens = menu_choice
-            game.reset(start_level=start_level, training_mode=(mode == "tspin"))
-            move_ctrl = MoveController()
-            last_drop = time.monotonic()
-            continue
-        if key in (ord("r"), ord("R")):
-            game.reset()
-            move_ctrl = MoveController()
-            last_drop = time.monotonic()
-            continue
-        if key in (ord("n"), ord("N")) and game.training_mode:
-            game.load_drill(game.drill_index + 1)
-            move_ctrl = MoveController()
-            last_drop = time.monotonic()
-            continue
-        if key in (ord("b"), ord("B")) and game.training_mode:
-            game.load_drill(game.drill_index - 1)
-            move_ctrl = MoveController()
-            last_drop = time.monotonic()
-            continue
-        if key in (ord("p"), ord("P")):
-            if not game.game_over:
-                game.paused = not game.paused
-                last_drop = time.monotonic()
-                if not game.paused and game.lock_start is not None:
-                    game.lock_start = last_drop
-            continue
-
-        if game.paused or game.game_over:
-            continue
-
-        if key in (curses.KEY_LEFT, ord("a"), ord("A")):
-            steps = move_ctrl.steps_for("left", lateral_sens, now)
-            if steps:
-                game.move_lateral(-1, steps, now=now)
-        elif key in (curses.KEY_RIGHT, ord("d"), ord("D")):
-            steps = move_ctrl.steps_for("right", lateral_sens, now)
-            if steps:
-                game.move_lateral(1, steps, now=now)
-        elif key in (curses.KEY_DOWN, ord("s"), ord("S")):
-            steps = move_ctrl.steps_for("down", down_sens, now)
-            if steps and game.soft_drop(steps, now=now):
-                last_drop = time.monotonic()
-        elif key in (curses.KEY_UP, ord("w"), ord("W"), ord("x"), ord("X")):
-            game.rotate(clockwise=True, now=now)
-        elif key in (ord("z"), ord("Z")):
-            game.rotate(clockwise=False, now=now)
-        elif key == ord(" "):
-            game.hard_drop()
-            last_drop = time.monotonic()
-        elif key in (ord("c"), ord("C"), ord("h"), ord("H")):
-            game.hold()
+    finally:
+        term_input.disable()
 
 
 def main():

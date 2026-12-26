@@ -12,13 +12,16 @@ from tetris import (
     BOARD_HEIGHT,
     BOARD_WIDTH,
     GHOST_GLYPH,
+    MAX_SENSITIVITY,
     PIECE_ROTATIONS,
     SLOT_GLYPH,
     TARGET_GLYPH,
+    HeldKeyController,
     MoveController,
     Piece,
     TetrisGame,
     load_config,
+    parse_kitty_events,
     render,
     rotate_matrix,
     save_config,
@@ -376,6 +379,100 @@ class TestTetris(unittest.TestCase):
         drawn_glyphs = [call.args[2] for call in stdscr.addstr.call_args_list if len(call.args) >= 3]
         self.assertIn(TARGET_GLYPH, drawn_glyphs)
         self.assertIn(SLOT_GLYPH, drawn_glyphs)
+
+    def test_high_sensitivity_levels_and_config_clamping(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = os.path.join(tmpdir, "config.json")
+            save_config({"start_level": 3, "lateral_sens": 10, "down_sens": 8}, path=cfg_path)
+            self.assertEqual(load_config(path=cfg_path), {"start_level": 3, "lateral_sens": 10, "down_sens": 8})
+
+            save_config({"start_level": 3, "lateral_sens": 99, "down_sens": -5}, path=cfg_path)
+            self.assertEqual(
+                load_config(path=cfg_path),
+                {"start_level": 3, "lateral_sens": MAX_SENSITIVITY, "down_sens": 1},
+            )
+
+        ctrl = MoveController()
+        # Single tap at high sensitivity moves 1 cell for precision
+        self.assertEqual(ctrl.steps_for("left", 10, 1.00), 1)
+        # Rapid held repeat accelerates across the board
+        self.assertEqual(ctrl.steps_for("left", 10, 1.04), 10)
+        self.assertEqual(ctrl.steps_for("right", 8, 2.00), 1)
+        self.assertEqual(ctrl.steps_for("right", 8, 2.04), 3)
+        # Resetting cooldowns (e.g. after rotate) prevents dropping immediate movement
+        self.assertEqual(ctrl.steps_for("left", 1, 3.00), 1)
+        ctrl.reset_cooldowns()
+        self.assertEqual(ctrl.steps_for("left", 1, 3.02), 1)
+
+    def test_held_key_controller_non_interrupting_and_direction_resume(self):
+        held = HeldKeyController()
+
+        # Hold left: immediate 1 step, then keeps repeating continuously even if piece rotates
+        self.assertEqual(held.press_horizontal("left", "left", 1.000), 1)
+        # Before DAS at sensitivity 5 (105ms), no extra step
+        self.assertEqual(held.tick(1.050, 5, 5), (0, 0, 0))
+        # Rotate happens here (does NOT touch held_ctrl) -> left keeps gliding after DAS!
+        dx, steps, _ = held.tick(1.110, 5, 5)
+        self.assertEqual((dx, steps), (-1, 1))
+        dx, steps, _ = held.tick(1.135, 5, 5)
+        self.assertEqual((dx, steps), (-1, 1))
+
+        # Press right while still holding left -> switches immediately to right
+        self.assertEqual(held.press_horizontal("right", "right", 1.150), 1)
+        self.assertEqual(held.active_horizontal(), "right")
+
+        # Release right while left is STILL held -> resumes left immediately without re-pressing!
+        held.release_horizontal("right", 1.180, 5)
+        self.assertEqual(held.active_horizontal(), "left")
+        dx, steps, _ = held.tick(1.184, 5, 5)
+        self.assertEqual((dx, steps), (-1, 1))
+
+        # Release left -> stops cleanly
+        held.release_horizontal("left", 1.200, 5)
+        self.assertIsNone(held.active_horizontal())
+        self.assertEqual(held.tick(1.300, 5, 5), (0, 0, 0))
+
+        # Level 10 (Instant): slides full width after short DAS (42ms)
+        self.assertEqual(held.press_horizontal("right", "right", 2.000), 1)
+        dx, steps, _ = held.tick(2.050, 10, 10)
+        self.assertEqual((dx, steps), (1, BOARD_WIDTH))
+
+    def test_parse_kitty_events_press_repeat_release_and_chunks(self):
+        raw = (
+            b"\x1b[1;1:1D"      # left press
+            b"\x1b[1;129:2D"    # left repeat with NumLock modifier
+            b"\x1b[1;129:3D"    # left release with NumLock modifier
+            b"\x1b[120;1:1u"    # 'x' press
+            b"\x1b[120;1:3u"    # 'x' release
+            b"\x1b[97:65;65:1u" # 'a' press with CapsLock
+            b"\x1b[32;1:1u"     # space press
+            b"\x1b[99;5:1u"     # Ctrl+C press
+            b"\x1bOC"           # legacy SS3 right arrow
+        )
+        events, rem = parse_kitty_events(raw)
+        self.assertEqual(rem, b"")
+        self.assertEqual(
+            events,
+            [
+                ("left", "press"),
+                ("left", "repeat"),
+                ("left", "release"),
+                ("x", "press"),
+                ("x", "release"),
+                ("a", "press"),
+                ("space", "press"),
+                ("ctrl_c", "press"),
+                ("right", "press"),
+            ],
+        )
+
+        # Split CSI sequence across two reads is buffered cleanly
+        ev1, rem1 = parse_kitty_events(b"\x1b[1;1:")
+        self.assertEqual(ev1, [])
+        self.assertEqual(rem1, b"\x1b[1;1:")
+        ev2, rem2 = parse_kitty_events(rem1 + b"3C")
+        self.assertEqual(ev2, [("right", "release")])
+        self.assertEqual(rem2, b"")
 
 
 if __name__ == "__main__":
