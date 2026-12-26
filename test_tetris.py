@@ -12,6 +12,9 @@ from tetris import (
     BOARD_HEIGHT,
     BOARD_WIDTH,
     GHOST_GLYPH,
+    PIECE_ROTATIONS,
+    SLOT_GLYPH,
+    TARGET_GLYPH,
     MoveController,
     Piece,
     TetrisGame,
@@ -188,6 +191,191 @@ class TestTetris(unittest.TestCase):
         self.assertIn(GHOST_GLYPH, drawn_glyphs)
         self.assertNotIn("██", drawn_glyphs)
         self.assertNotIn("░░", drawn_glyphs)
+
+    def test_srs_t_spin_triple_kick_and_scoring(self):
+        self.game.reset(start_level=1, training_mode=True)
+        self.game.load_drill(9)  # 10. TST (Triple)
+        self.assertEqual(self.game.current.kind, "T")
+        self.assertEqual(self.game.suggestion_action, "TSPIN")
+        self.assertIn("TST", self.game.suggestion_text)
+
+        # Drop at x=6, slide left to x=5 under TST overhang, rotate CW (SRS kick #5: -1, +2)
+        self.game.current.x = 6
+        self.game.current.y = self.game.ghost_y()
+        self.assertTrue(self.game.move(-1, 0))
+        self.assertTrue(self.game.rotate(clockwise=True))
+        self.assertEqual(self.game.last_kick_index, 4)
+        self.game.lock_piece()
+
+        self.assertEqual(self.game.last_t_spin, "T-SPIN TRIPLE")
+        self.assertEqual(self.game.lines, 3)
+        self.assertEqual(self.game.score, 1600)
+
+    def test_hard_drop_clears_rotate_flag_when_falling(self):
+        self.game.reset(start_level=1, training_mode=True)
+        self.game.load_drill(2)  # TSD Esquerda
+        # Rotate T twice in mid-air and hard-drop straight into open space -> must NOT count as T-Spin
+        self.game.rotate(clockwise=True)
+        self.game.rotate(clockwise=True)
+        self.game.current.x = 3
+        self.assertGreater(self.game.ghost_y(), self.game.current.y)
+        self.game.hard_drop()
+        self.assertIsNone(self.game.last_t_spin)
+
+    def test_lock_delay_resets_when_descending_to_lower_row(self):
+        # Create a ledge at row 16 on columns 0..4
+        for c in range(5):
+            self.game.board[16][c] = 8
+        self.game.current = Piece("O")
+        self.game.current.x = 3
+        self.game.current.y = 14  # Resting on ledge
+        self.assertTrue(self.game.is_grounded())
+
+        # Exhaust several grounded adjustments on the ledge
+        self.game.update_lock(1.0)
+        self.game.move(-1, 0, now=1.2)
+        self.game.move(1, 0, now=1.3)
+        self.assertLess(self.game.lock_delay, TetrisGame.LOCK_DELAY)
+
+        # Slide off ledge and descend to a strictly lower row -> full lock delay restored
+        self.assertTrue(self.game.move(1, 0, now=1.4))
+        self.assertTrue(self.game.move(1, 0, now=1.5))
+        self.assertTrue(self.game.move(0, 1, now=1.6))
+        self.assertEqual(self.game.lock_delay, TetrisGame.LOCK_DELAY)
+        self.assertEqual(self.game.lock_resets, 0)
+
+    def test_combo_b2b_and_perfect_clear_bonuses(self):
+        # 1st difficult clear: Tetris (4 lines) + Perfect Clear
+        self.game.reset(start_level=1)
+        for r in range(BOARD_HEIGHT - 4, BOARD_HEIGHT):
+            self.game.board[r] = [1] * (BOARD_WIDTH - 1) + [0]
+        self.game.current = Piece("I")
+        self.game.rotate(clockwise=True)  # vertical I in col 2 of 4x4
+        self.game.current.x = 7
+        self.game.current.y = BOARD_HEIGHT - 4
+        self.game.lock_piece()
+        # Tetris (800) + Perfect Clear 4 lines (2000) = 2800
+        self.assertEqual(self.game.score, 2800)
+        self.assertTrue(self.game.b2b)
+        self.assertEqual(self.game.combo, 0)
+
+        # 2nd consecutive difficult clear: B2B Tetris (800 * 1.5 = 1200) + Combo 1 (50) at level 2!
+        # (level became 2 after crossing 2000 pts)
+        self.assertEqual(self.game.level, 2)
+        for r in range(BOARD_HEIGHT - 4, BOARD_HEIGHT):
+            self.game.board[r] = [1] * (BOARD_WIDTH - 1) + [0]
+        self.game.board[BOARD_HEIGHT - 5][0] = 1  # prevent second PC
+        self.game.current = Piece("I")
+        self.game.rotate(clockwise=True)
+        self.game.current.x = 7
+        self.game.current.y = BOARD_HEIGHT - 4
+        self.game.lock_piece()
+        # Level 2: B2B Tetris = 800 * 2 * 1.5 = 2400, Combo 1 = 50 * 1 * 2 = 100 -> +2500
+        self.assertEqual(self.game.score, 2800 + 2500)
+        self.assertEqual(self.game.b2b_count, 1)
+        self.assertEqual(self.game.combo, 1)
+
+    def test_coach_guides_overhang_setup_then_tsd_in_drills_6_7_8(self):
+        for drill_idx in (5, 6, 7):  # Drills 6 (O), 7 (J), 8 (L)
+            self.game.reset(start_level=1, training_mode=True)
+            self.game.load_drill(drill_idx)
+            self.assertEqual(self.game.suggestion_action, "SETUP")
+            self.assertIn("TSD", self.game.suggestion_text)
+            self.assertEqual(len(self.game.target_cells), 4)
+            self.assertTrue(self.game.suggestion_steps)
+
+            # Execute the coach's recommended setup placement
+            p = self.game.last_suggestion["placement"]
+            self.assertIsNotNone(p)
+            self.game.current.x = p["x"]
+            self.game.current.y = p["y"]
+            self.game.current.rotation = p["rot"]
+            self.game.current.matrix = [row[:] for row in PIECE_ROTATIONS[self.game.current.kind][p["rot"]]]
+            self.game.lock_piece()
+
+            # Next piece is T, and coach should now detect the ready TSD!
+            self.assertEqual(self.game.current.kind, "T")
+            self.assertEqual(self.game.suggestion_action, "TSPIN")
+            self.assertIn("TSD", self.game.suggestion_text)
+
+    def test_coach_recommends_hold_to_grab_t_and_to_save_t(self):
+        # Drill 9: slot ready, current is I, next is T -> recommend HOLD to grab T
+        self.game.reset(start_level=1, training_mode=True)
+        self.game.load_drill(8)
+        self.assertEqual(self.game.current.kind, "I")
+        self.assertEqual(self.game.suggestion_action, "HOLD")
+        self.assertIn("HOLD", self.game.suggestion_text)
+
+        # Holding swaps in T -> immediately switches to TSPIN target
+        self.assertTrue(self.game.hold())
+        self.assertEqual(self.game.current.kind, "T")
+        self.assertEqual(self.game.suggestion_action, "TSPIN")
+        self.assertIn("TSD", self.game.suggestion_text)
+
+        # Reverse scenario: overhang missing (Drill 6 board), current is T, next is O -> save T in Hold!
+        self.game.load_drill(5)
+        self.game.next_queue = ["O", "I", "L"]
+        self.game.current = Piece("T")
+        self.game.can_hold = True
+        self.game.hold_kind = None
+        self.game.update_t_spin_suggestion()
+        self.assertEqual(self.game.suggestion_action, "HOLD")
+        self.assertIn("Guarde T", self.game.suggestion_text)
+
+    def test_coach_ignores_unreachable_sealed_t_spin_cave(self):
+        self.game.reset(start_level=1, training_mode=True)
+        self.game.board = [[0] * BOARD_WIDTH for _ in range(BOARD_HEIGHT)]
+        # Build a sealed T-shaped cave completely covered by a solid roof at row 16
+        self.game.board[16] = [8] * BOARD_WIDTH
+        self.game.board[17] = [8, 8, 8, 8, 0, 0, 0, 0, 0, 0]
+        self.game.board[18] = [8, 8, 8, 0, 0, 0, 8, 8, 8, 8]
+        self.game.board[19] = [8, 8, 8, 8, 0, 8, 8, 8, 8, 8]
+        cells, _ = self.game.find_t_spin_suggestion()
+        self.assertEqual(cells, [])
+
+    def test_coach_induces_t_spins_from_empty_board(self):
+        self.game.reset(start_level=1, training_mode=True)
+        self.game.board = [[0] * BOARD_WIDTH for _ in range(BOARD_HEIGHT)]
+        self.game.hold_kind = None
+        self.game.can_hold = True
+        self.game.t_spins_done = 0
+        self.game.update_t_spin_suggestion()
+
+        for _ in range(45):
+            self.assertFalse(self.game.game_over)
+            s = self.game.last_suggestion
+            self.assertIsNotNone(s)
+            if s["action"] == "HOLD" and self.game.can_hold:
+                self.game.hold()
+                continue
+            p = s["placement"]
+            self.assertIsNotNone(p)
+            self.game.current.x = p["x"]
+            self.game.current.y = p["y"]
+            self.game.current.rotation = p["rot"]
+            self.game.current.matrix = [row[:] for row in PIECE_ROTATIONS[self.game.current.kind][p["rot"]]]
+            if s["action"] == "TSPIN":
+                self.game.last_action_was_rotate = True
+                self.game.last_kick_index = max(0, p["kick_index"])
+            else:
+                self.game.last_action_was_rotate = False
+                self.game.last_kick_index = 0
+            self.game.lock_piece()
+
+        self.assertGreaterEqual(self.game.t_spins_done, 2)
+
+    def test_render_training_mode_draws_target_and_slot_markers(self):
+        stdscr = MagicMock()
+        stdscr.getmaxyx.return_value = (30, 80)
+        self.game.reset(start_level=1, training_mode=True)
+        self.game.load_drill(5)  # Drill 6: O overhang setup + TSD slot preview
+
+        with patch("tetris.curses.color_pair", return_value=0):
+            render(stdscr, self.game)
+
+        drawn_glyphs = [call.args[2] for call in stdscr.addstr.call_args_list if len(call.args) >= 3]
+        self.assertIn(TARGET_GLYPH, drawn_glyphs)
+        self.assertIn(SLOT_GLYPH, drawn_glyphs)
 
 
 if __name__ == "__main__":
