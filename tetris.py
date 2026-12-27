@@ -152,7 +152,14 @@ T_FRONT_CORNERS = {
 
 TSPIN_DRILLS = [
     {
-        "name": "1. TSS Esquerda",
+        "name": "1. Treino Livre",
+        "tip": "Tabuleiro limpo: siga ◈",
+        "queue": [],
+        "rows": {},
+        "target": [],
+    },
+    {
+        "name": "2. TSS Esquerda",
         "tip": "Gire T (X), desca e gire (X)",
         "queue": ["T"],
         "rows": {
@@ -163,7 +170,7 @@ TSPIN_DRILLS = [
         "target": [(3, 18), (4, 18), (5, 18), (4, 19)],
     },
     {
-        "name": "2. TSS Direita",
+        "name": "3. TSS Direita",
         "tip": "Gire (Z), desca e gire (Z)",
         "queue": ["T"],
         "rows": {
@@ -174,7 +181,7 @@ TSPIN_DRILLS = [
         "target": [(4, 18), (5, 18), (6, 18), (5, 19)],
     },
     {
-        "name": "3. TSD Esquerda",
+        "name": "4. TSD Esquerda",
         "tip": "Encaixe sob o teto e gire (X)",
         "queue": ["T"],
         "rows": {
@@ -185,7 +192,7 @@ TSPIN_DRILLS = [
         "target": [(3, 18), (4, 18), (5, 18), (4, 19)],
     },
     {
-        "name": "4. TSD Direita",
+        "name": "5. TSD Direita",
         "tip": "Use giro anti-horario (Z)",
         "queue": ["T"],
         "rows": {
@@ -196,7 +203,7 @@ TSPIN_DRILLS = [
         "target": [(4, 18), (5, 18), (6, 18), (5, 19)],
     },
     {
-        "name": "5. TSD no Centro",
+        "name": "6. TSD no Centro",
         "tip": "Poco central: desca e gire (X)",
         "queue": ["T"],
         "rows": {
@@ -207,7 +214,7 @@ TSPIN_DRILLS = [
         "target": [(4, 18), (5, 18), (6, 18), (5, 19)],
     },
     {
-        "name": "6. Monte Teto (O)",
+        "name": "7. Monte Teto (O)",
         "tip": "Feche o teto com O, depois TSD",
         "queue": ["O", "T"],
         "rows": {
@@ -218,7 +225,7 @@ TSPIN_DRILLS = [
         "target": [(3, 18), (4, 18), (5, 18), (4, 19)],
     },
     {
-        "name": "7. Monte Teto (J)",
+        "name": "8. Monte Teto (J)",
         "tip": "Feche o teto com J, depois TSD",
         "queue": ["J", "T"],
         "rows": {
@@ -229,7 +236,7 @@ TSPIN_DRILLS = [
         "target": [(3, 18), (4, 18), (5, 18), (4, 19)],
     },
     {
-        "name": "8. Monte Teto (L)",
+        "name": "9. Monte Teto (L)",
         "tip": "Gire L 2x na dir., depois TSD",
         "queue": ["L", "T"],
         "rows": {
@@ -240,7 +247,7 @@ TSPIN_DRILLS = [
         "target": [(4, 18), (5, 18), (6, 18), (5, 19)],
     },
     {
-        "name": "9. Guarde T (Hold)",
+        "name": "10. Guarde T (Hold)",
         "tip": "Use C p/ guardar I e use o T",
         "queue": ["I", "T"],
         "rows": {
@@ -251,7 +258,7 @@ TSPIN_DRILLS = [
         "target": [(3, 18), (4, 18), (5, 18), (4, 19)],
     },
     {
-        "name": "10. TST (Triple)",
+        "name": "11. TST (Triple)",
         "tip": "Desca, encoste esq e gire (X)",
         "queue": ["T"],
         "rows": {
@@ -262,16 +269,6 @@ TSPIN_DRILLS = [
             19: "#####.####",
         },
         "target": [(5, 17), (5, 18), (6, 18), (5, 19)],
-    },
-    {
-        "name": "11. Treino Livre",
-        "tip": "Siga os alvos ◈ p/ montar TSD",
-        "queue": ["L", "O", "T"],
-        "rows": {
-            18: "##........",
-            19: "###...####",
-        },
-        "target": [],
     },
 ]
 
@@ -1091,23 +1088,27 @@ def evaluate_board_for_t_spin(board, lines_cleared=0):
 
             left_sh = board[r_bot][bx] != 0
             right_sh = board[r_bot][bx + 2] != 0
+            both_sh = left_sh and right_sh
 
             p_score = 0.0
-            if left_sh and right_sh:
+            if both_sh:
                 p_score += 980.0
             elif left_sh or right_sh:
+                if left_oh or right_oh:
+                    continue  # Overhang without both shoulders creates a stalled non-T-Spin notch
                 p_score += 290.0
             else:
                 continue  # Need at least one shoulder to form a T-well
 
-            if left_oh or right_oh:
+            if both_sh and (left_oh or right_oh):
                 p_score += 520.0
 
             # Support wall next to pocket so an overhang can be placed cleanly
-            if bx > 0 and board[r_mid][bx - 1] != 0 and not left_oh:
-                p_score += 220.0
-            if bx + 3 < BOARD_WIDTH and board[r_mid][bx + 3] != 0 and not right_oh:
-                p_score += 220.0
+            if both_sh:
+                if bx > 0 and board[r_mid][bx - 1] != 0 and not left_oh:
+                    p_score += 220.0
+                if bx + 3 < BOARD_WIDTH and board[r_mid][bx + 3] != 0 and not right_oh:
+                    p_score += 220.0
 
             fill_bot = sum(
                 1 for cx in range(BOARD_WIDTH) if cx not in (bx, bx + 1, bx + 2) and board[r_bot][cx] != 0
@@ -1115,11 +1116,14 @@ def evaluate_board_for_t_spin(board, lines_cleared=0):
             fill_mid = sum(
                 1 for cx in range(BOARD_WIDTH) if cx not in (bx, bx + 1, bx + 2) and board[r_mid][cx] != 0
             )
-            p_score += fill_bot * 85.0 + fill_mid * 75.0
-            if left_sh and right_sh and fill_bot == BOARD_WIDTH - 3:
-                p_score += 320.0
-            if fill_mid == BOARD_WIDTH - 3:
-                p_score += 320.0
+            if both_sh:
+                p_score += fill_bot * 85.0 + fill_mid * 75.0
+                if fill_bot == BOARD_WIDTH - 3:
+                    p_score += 320.0
+                if fill_mid == BOARD_WIDTH - 3:
+                    p_score += 320.0
+            else:
+                p_score += fill_bot * 35.0 + fill_mid * 25.0
 
             p_score += (by - 10) * 35.0
             if 1 <= bx <= 6:
@@ -1172,8 +1176,18 @@ def evaluate_board_for_t_spin(board, lines_cleared=0):
             continue
         bumpiness += abs(heights[c] - heights[c + 1])
 
+    extra_wells = 0
+    for c in range(BOARD_WIDTH):
+        if c in well_cols:
+            continue
+        left_h = heights[c - 1] if c > 0 else BOARD_HEIGHT
+        right_h = heights[c + 1] if c < BOARD_WIDTH - 1 else BOARD_HEIGHT
+        depth = min(left_h, right_h) - heights[c]
+        if depth >= 3:
+            extra_wells += depth - 2
+
     agg_height = sum(heights)
-    health_score = -520.0 * holes - 45.0 * covered - 20.0 * agg_height - 22.0 * bumpiness
+    health_score = -520.0 * holes - 45.0 * covered - 20.0 * agg_height - 22.0 * bumpiness - 95.0 * extra_wells
     if max_h > 9:
         health_score -= 90.0 * ((max_h - 9) ** 2)
 
@@ -1405,6 +1419,9 @@ class TetrisGame:
             self.start_level = max(1, min(10, start_level))
         if training_mode is not None:
             self.training_mode = training_mode
+            if training_mode:
+                self.drill_index = 0
+                self.t_spins_done = 0
         self.board = [[0 for _ in range(BOARD_WIDTH)] for _ in range(BOARD_HEIGHT)]
         self.bag = []
         self.hold_kind = None
@@ -1444,6 +1461,7 @@ class TetrisGame:
             for col_idx, ch in enumerate(pattern):
                 if ch == "#":
                     self.board[row_idx][col_idx] = 8
+        self.bag = []
         self.hold_kind = None
         self.can_hold = True
         self.combo = -1

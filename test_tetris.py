@@ -156,9 +156,29 @@ class TestTetris(unittest.TestCase):
             clamped = load_config(path=cfg_path)
             self.assertEqual(clamped, {"start_level": 10, "lateral_sens": 1, "down_sens": 3})
 
+    def test_t_spin_training_starts_with_empty_board(self):
+        self.game.reset(start_level=1, training_mode=True)
+        self.assertEqual(self.game.drill_index, 0)
+        self.assertTrue(all(cell == 0 for row in self.game.board for cell in row))
+        self.assertEqual(len(self.game.next_queue), 3)
+        self.assertIsNotNone(self.game.last_suggestion)
+        self.assertTrue(self.game.target_cells)
+        self.assertTrue(self.game.suggestion_steps)
+
+        # Switching drills and pressing R keeps current drill,
+        # while re-entering training mode from menu returns to empty board
+        self.game.load_drill(3)
+        self.assertTrue(any(cell != 0 for row in self.game.board for cell in row))
+        self.game.reset()
+        self.assertEqual(self.game.drill_index, 3)
+
+        self.game.reset(start_level=1, training_mode=True)
+        self.assertEqual(self.game.drill_index, 0)
+        self.assertTrue(all(cell == 0 for row in self.game.board for cell in row))
+
     def test_t_spin_training_drill_detection_and_advance(self):
         self.game.reset(start_level=1, training_mode=True)
-        self.game.load_drill(2)  # 3. TSD Esquerda
+        self.game.load_drill(3)  # 4. TSD Esquerda
         self.assertEqual(self.game.current.kind, "T")
 
         # Rotate clockwise, move into slot, drop, rotate clockwise into TSD
@@ -171,11 +191,11 @@ class TestTetris(unittest.TestCase):
         self.assertEqual(self.game.last_t_spin, "T-SPIN DOUBLE")
         self.assertEqual(self.game.t_spins_done, 1)
         self.assertEqual(self.game.score, 1200)
-        self.assertEqual(self.game.drill_index, 2)  # Continues playing freely on current board
+        self.assertEqual(self.game.drill_index, 3)  # Continues playing freely on current board
 
     def test_t_spin_suggestion_detects_slot(self):
         self.game.reset(start_level=1, training_mode=True)
-        self.game.load_drill(2)  # 3. TSD Esquerda
+        self.game.load_drill(3)  # 4. TSD Esquerda
         cells, text = self.game.find_t_spin_suggestion()
         self.assertEqual(len(cells), 4)
         self.assertIn("TSD", text)
@@ -197,7 +217,7 @@ class TestTetris(unittest.TestCase):
 
     def test_srs_t_spin_triple_kick_and_scoring(self):
         self.game.reset(start_level=1, training_mode=True)
-        self.game.load_drill(9)  # 10. TST (Triple)
+        self.game.load_drill(10)  # 11. TST (Triple)
         self.assertEqual(self.game.current.kind, "T")
         self.assertEqual(self.game.suggestion_action, "TSPIN")
         self.assertIn("TST", self.game.suggestion_text)
@@ -216,7 +236,7 @@ class TestTetris(unittest.TestCase):
 
     def test_hard_drop_clears_rotate_flag_when_falling(self):
         self.game.reset(start_level=1, training_mode=True)
-        self.game.load_drill(2)  # TSD Esquerda
+        self.game.load_drill(3)  # TSD Esquerda
         # Rotate T twice in mid-air and hard-drop straight into open space -> must NOT count as T-Spin
         self.game.rotate(clockwise=True)
         self.game.rotate(clockwise=True)
@@ -279,7 +299,7 @@ class TestTetris(unittest.TestCase):
         self.assertEqual(self.game.combo, 1)
 
     def test_coach_guides_overhang_setup_then_tsd_in_drills_6_7_8(self):
-        for drill_idx in (5, 6, 7):  # Drills 6 (O), 7 (J), 8 (L)
+        for drill_idx in (6, 7, 8):  # Drills 7 (O), 8 (J), 9 (L)
             self.game.reset(start_level=1, training_mode=True)
             self.game.load_drill(drill_idx)
             self.assertEqual(self.game.suggestion_action, "SETUP")
@@ -302,9 +322,9 @@ class TestTetris(unittest.TestCase):
             self.assertIn("TSD", self.game.suggestion_text)
 
     def test_coach_recommends_hold_to_grab_t_and_to_save_t(self):
-        # Drill 9: slot ready, current is I, next is T -> recommend HOLD to grab T
+        # Drill 10: slot ready, current is I, next is T -> recommend HOLD to grab T
         self.game.reset(start_level=1, training_mode=True)
-        self.game.load_drill(8)
+        self.game.load_drill(9)
         self.assertEqual(self.game.current.kind, "I")
         self.assertEqual(self.game.suggestion_action, "HOLD")
         self.assertIn("HOLD", self.game.suggestion_text)
@@ -315,8 +335,8 @@ class TestTetris(unittest.TestCase):
         self.assertEqual(self.game.suggestion_action, "TSPIN")
         self.assertIn("TSD", self.game.suggestion_text)
 
-        # Reverse scenario: overhang missing (Drill 6 board), current is T, next is O -> save T in Hold!
-        self.game.load_drill(5)
+        # Reverse scenario: overhang missing (Drill 7 board), current is T, next is O -> save T in Hold!
+        self.game.load_drill(6)
         self.game.next_queue = ["O", "I", "L"]
         self.game.current = Piece("T")
         self.game.can_hold = True
@@ -338,11 +358,7 @@ class TestTetris(unittest.TestCase):
 
     def test_coach_induces_t_spins_from_empty_board(self):
         self.game.reset(start_level=1, training_mode=True)
-        self.game.board = [[0] * BOARD_WIDTH for _ in range(BOARD_HEIGHT)]
-        self.game.hold_kind = None
-        self.game.can_hold = True
-        self.game.t_spins_done = 0
-        self.game.update_t_spin_suggestion()
+        self.assertTrue(all(cell == 0 for row in self.game.board for cell in row))
 
         for _ in range(45):
             self.assertFalse(self.game.game_over)
@@ -371,7 +387,7 @@ class TestTetris(unittest.TestCase):
         stdscr = MagicMock()
         stdscr.getmaxyx.return_value = (30, 80)
         self.game.reset(start_level=1, training_mode=True)
-        self.game.load_drill(5)  # Drill 6: O overhang setup + TSD slot preview
+        self.game.load_drill(6)  # Drill 7: O overhang setup + TSD slot preview
 
         with patch("tetris.curses.color_pair", return_value=0):
             render(stdscr, self.game)
